@@ -2,7 +2,7 @@
 using System.Data;
 using System.Windows;
 
-namespace FileUpload.Client;
+namespace Client;
 
 /// <summary>
 /// Interaction logic for App.xaml
