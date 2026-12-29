@@ -97,7 +97,7 @@ Mọi nhánh lỗi của từng file đều đảm bảo **giải phóng tài ng
 | **ERR-10** | Không đọc được file trên máy Client (file bị xóa, di chuyển hoặc bị khóa) | Đánh dấu riêng file đó là `Lỗi` (*"Không thể đọc file trên máy"*), không gửi request. | Không nhận request. |
 | **ERR-11** | Lỗi ghi file trên Server (đầy ổ đĩa, thiếu quyền ghi, lỗi I/O) | Nhận `500`, chuyển dòng file sang `Lỗi` và hiển thị thông báo lỗi. | Đóng stream, **xóa file tạm chưa hoàn chỉnh**, ghi log sự cố và trả `500 Internal Server Error`. |
 
-## 6. Điểm đồng bộ với các tài liệu khác trong `docs/`
+## 6. Điểm đồng bộ với các tài liệu khác trong `DOCX/`
 
 - **`01-yeu-cau-va-pham-vi.md` (`UPLOAD-2, 4, 6`):** Luồng trên chỉ bao gồm các chức năng bắt buộc đã thống nhất; nếu nhóm chốt thêm thao tác phụ (như xóa dòng khỏi danh sách chờ) ở phần mở rộng thì bổ sung sau.
 - **`03-chinh-sach-file-va-loi.md` (`UPLOAD-5`):** Thời gian timeout cụ thể, quy định dọn file tạm và danh mục mã chuỗi `code` trong JSON lỗi tuân theo thông số chốt tại tài liệu chính sách.
