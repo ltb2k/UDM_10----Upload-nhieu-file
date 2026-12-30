@@ -1,6 +1,5 @@
 # GD5 — Giới hạn file và chính sách xử lý lỗi
 
-*Tài liệu thiết kế Giai đoạn 1 cho đề tài **UDM_10 — Upload nhiều file**. Đây là đặc tả yêu cầu và chính sách xử lý; nội dung không khẳng định chức năng đã được triển khai hoặc kiểm thử thành công.*
 
 ## 1. Mục đích và phạm vi
 
