@@ -1,5 +1,9 @@
-var builder = WebApplication.CreateBuilder(args);
 
+using Server.Interfaces;
+using Server.Services;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddScoped<IFileStorage, FakeFileStorage>();
 // Add services to the container.
 
 builder.Services.AddControllers();
