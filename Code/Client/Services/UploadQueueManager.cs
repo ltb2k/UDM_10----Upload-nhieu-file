@@ -2,197 +2,107 @@ using System.IO;
 
 namespace Client.Services;
 
+// Gọi Enqueue và Start từ UI thread.
 public sealed class UploadQueueManager : IUploadQueueManager
 {
-    public const int MaxConcurrent = 3;
-    public const long MaxFileBytes = 104_857_600;
+    private const int MaxConcurrent = 3;
+    private const long MaxFileBytes = 104_857_600;
 
-    private readonly IUploadService _service;
+    private readonly IUploadService _uploadService;
     private readonly Action<string> _log;
-
-    // _gate bảo vệ toàn bộ các biến bên dưới
-    private readonly object _gate = new();
-    private readonly Queue<Job> _pending = new();   // FIFO: file thêm sau chạy sau
-    private readonly HashSet<Guid> _ids = new();    // chống thêm trùng
-    private int _active;                            // số request chưa kết thúc
-    private bool _running;                          // đang có một đợt upload
-    private int _sequence;
+    private readonly SemaphoreSlim _slots = new(MaxConcurrent);
+    private readonly HashSet<Guid> _ids = new();
+    private readonly List<UploadJob> _waiting = new(); // chờ bấm Start
+    private int _unfinished;                           // file đã chạy nhưng chưa xong
 
     public event Action<UploadUpdate>? Updated;
 
-    /// log được gọi trong khi đang giữ lock: chỉ ghi nhanh, không được gọi Dispatcher.Invoke.
-    public UploadQueueManager(IUploadService service, Action<string>? log = null)
-    {
-        _service = service;
-        _log = log ?? (line => System.Diagnostics.Debug.WriteLine(line));
-    }
+    public int ActiveCount => MaxConcurrent - _slots.CurrentCount;
 
-    public int ActiveCount
+    public UploadQueueManager(IUploadService uploadService, Action<string>? log = null)
     {
-        get { lock (_gate) return _active; }
+        _uploadService = uploadService;
+        _log = log ?? (message => System.Diagnostics.Debug.WriteLine(message));
     }
 
     public bool Enqueue(Guid id, string filePath, long size)
     {
-        bool joinsBatch;
-        lock (_gate)
-        {
-            if (!_ids.Add(id)) return false;
-            joinsBatch = _running;
-        }
+        if (!_ids.Add(id)) return false;
 
-        var job = new Job(id, filePath, size);
-        var error = size <= 0 ? "File rỗng (0 byte)."
-                  : size > MaxFileBytes ? $"File vượt quá giới hạn {MaxFileBytes} byte."
-                  : null;
-        if (error is not null)
+        var job = new UploadJob(id, filePath, size);
+
+        if (size <= 0 || size > MaxFileBytes)
         {
             Log("REJECT", job);
-            Notify(new UploadUpdate(id, UploadStatus.Failed, Error: error));
+            Updated?.Invoke(new(id, UploadStatus.Failed, Error: $"File phải từ 1 đến {MaxFileBytes} byte."));
             return false;
         }
 
-        // Báo Pending trước khi vào hàng đợi, để Pending không đến sau Uploading
-        Notify(new UploadUpdate(id, UploadStatus.Pending));
+        Log("ENQUEUE", job);
+        Updated?.Invoke(new(id, UploadStatus.Pending));
 
-        List<Job> ready;
-        lock (_gate)
-        {
-            _pending.Enqueue(job);
-            // File thêm giữa đợt vẫn thuộc đợt đó, kể cả khi đợt vừa kết thúc trong lúc đang thêm
-            if (joinsBatch) _running = true;
-            Log("ENQUEUE", job);
-            ready = TakeReady();
-        }
-        Launch(ready);
+        if (_unfinished > 0) Run(job); // đang upload thì file mới tự chạy
+        else _waiting.Add(job);
+
         return true;
     }
 
     public void Start()
     {
-        List<Job> ready;
-        lock (_gate)
+        foreach (var job in _waiting) Run(job);
+        _waiting.Clear(); // bấm lại không gửi trùng
+    }
+
+    private void Run(UploadJob job)
+    {
+        Interlocked.Increment(ref _unfinished);
+        _ = UploadAsync(job);
+    }
+
+    private async Task UploadAsync(UploadJob job)
+    {
+        await _slots.WaitAsync(); // tối đa 3 file cùng lúc
+
+        long sentBytes = 0;
+        var finished = false;
+        var progress = new Progress<long>(bytes =>
         {
-            if (_pending.Count == 0) return;
-            _running = true;
-            ready = TakeReady(); // bấm lặp: file đã lấy ra khỏi hàng đợi nên không gửi lại
-        }
-        Launch(ready);
-    }
+            if (finished) return;
 
-    // Chỉ gọi khi đang giữ _gate
-    private List<Job> TakeReady()
-    {
-        var ready = new List<Job>();
-        while (_running && _active < MaxConcurrent && _pending.Count > 0)
-        {
-            var job = _pending.Dequeue();
-            _active++;
-            Log("START", job);
-            ready.Add(job);
-        }
-        return ready;
-    }
+            sentBytes = bytes;
+            Updated?.Invoke(new(job.Id, UploadStatus.Uploading, bytes, job.PercentOf(bytes)));
+            if (bytes == job.Size) Log("BODY_SENT", job); // vẫn giữ slot, chờ phản hồi
+        });
 
-    private void Launch(List<Job> jobs)
-    {
-        // Task.Run để việc mở/đọc file không chạy trên UI thread
-        foreach (var job in jobs) _ = Task.Run(() => RunAsync(job));
-    }
-
-    private async Task RunAsync(Job job)
-    {
-        var progress = new JobProgress(this, job);
-        var outcome = "FAILED";
         try
         {
-            UploadUpdate final;
-            try
-            {
-                Notify(new UploadUpdate(job.Id, UploadStatus.Uploading));
-                var result = await _service.UploadAsync(job.Path, progress).ConfigureAwait(false);
-                progress.Close();
-                final = new UploadUpdate(job.Id, UploadStatus.Completed, job.Size, 100, result.SavedFileName);
-                outcome = "RESPONSE";
-            }
-            catch (Exception ex) // lỗi của file này không được lan sang file khác
-            {
-                var sent = progress.Close();
-                final = new UploadUpdate(job.Id, UploadStatus.Failed, sent, Percent(sent, job.Size), Error: ex.Message);
-            }
-            Notify(final);
+            Log("START", job);
+            Updated?.Invoke(new(job.Id, UploadStatus.Uploading));
+
+            var result = await _uploadService.UploadAsync(job.FilePath, progress);
+
+            finished = true;
+            Log("RESPONSE", job);
+            Updated?.Invoke(new(job.Id, UploadStatus.Completed, job.Size, 100, result.SavedFileName));
+        }
+        catch (Exception ex)
+        {
+            finished = true;
+            Log("FAILED", job);
+            Updated?.Invoke(new(job.Id, UploadStatus.Failed, sentBytes, job.PercentOf(sentBytes), Error: ex.Message));
         }
         finally
         {
-            Release(job, outcome); // nơi DUY NHẤT nhả slot, chạy đúng một lần cho mỗi file
+            Interlocked.Decrement(ref _unfinished);
+            _slots.Release(); // xong hay lỗi đều nhả đúng một lần
         }
     }
 
-    private void Release(Job job, string outcome)
+    private void Log(string action, UploadJob job) =>
+        _log($"{DateTime.Now:HH:mm:ss.fff} {action} active={ActiveCount} file={Path.GetFileName(job.FilePath)}");
+
+    private sealed record UploadJob(Guid Id, string FilePath, long Size)
     {
-        List<Job> ready;
-        lock (_gate)
-        {
-            _active--;
-            Log(outcome, job);
-            ready = TakeReady();
-            // Hết việc thì kết thúc đợt: file thêm sau đó chờ bấm Start
-            if (_active == 0 && _pending.Count == 0) _running = false;
-        }
-        Launch(ready);
-    }
-
-    private void Notify(UploadUpdate update)
-    {
-        try { Updated?.Invoke(update); }
-        catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Lỗi ở nơi nhận Updated: {ex}"); }
-    }
-
-    private void Log(string name, Job job)
-    {
-        lock (_gate)
-        {
-            try
-            {
-                _log($"{DateTime.Now:HH:mm:ss.fff} #{++_sequence:D3} {name,-9} " +
-                     $"active={_active} id={job.Id.ToString("N")[..8]} file={Path.GetFileName(job.Path)}");
-            }
-            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Lỗi ghi log: {ex}"); }
-        }
-    }
-
-    private static int Percent(long sent, long size) => (int)(sent * 100 / size);
-
-    private sealed record Job(Guid Id, string Path, long Size);
-
-    // Không dùng Progress<T> vì nó báo bất đồng bộ, có thể đến sau Completed/Failed
-    private sealed class JobProgress(UploadQueueManager owner, Job job) : IProgress<long>
-    {
-        private readonly object _sync = new();
-        private long _sent;
-        private bool _closed;
-
-        public void Report(long value)
-        {
-            lock (_sync)
-            {
-                value = Math.Min(value, job.Size);
-                if (_closed || value <= _sent) return; // tiến trình không lùi
-                _sent = value;
-
-                // 100% vẫn là Uploading và vẫn giữ slot cho đến khi có phản hồi
-                owner.Notify(new UploadUpdate(job.Id, UploadStatus.Uploading, value, Percent(value, job.Size)));
-                if (value == job.Size) owner.Log("BODY_SENT", job);
-            }
-        }
-
-        public long Close()
-        {
-            lock (_sync)
-            {
-                _closed = true;
-                return _sent;
-            }
-        }
+        public int PercentOf(long bytes) => (int)(bytes * 100 / Size);
     }
 }
