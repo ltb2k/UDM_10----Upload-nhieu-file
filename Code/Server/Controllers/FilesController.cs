@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Net.Http.Headers;
 using Server.DTOs;
 using Server.Interfaces;
+using Server.Services;
 
 namespace Server.Controllers;
 
@@ -10,7 +11,11 @@ namespace Server.Controllers;
 [Route("api/files")]
 public class FilesController(IFileStorage storage) : ControllerBase
 {
+    private const long MaxFileBytes = 104_857_600;
+    private const long MaxRequestBytes = MaxFileBytes + 1_048_576; // chừa chỗ cho header multipart
+
     [HttpPost("upload")]
+    [RequestSizeLimit(MaxRequestBytes)]
     public async Task<IActionResult> Upload()
     {
         var ct = HttpContext.RequestAborted;
@@ -23,31 +28,58 @@ public class FilesController(IFileStorage storage) : ControllerBase
         if (string.IsNullOrEmpty(boundary))
             return Invalid();
 
-        var reader = new MultipartReader(boundary, Request.Body);
-        MultipartSection? section;
-
-        while ((section = await reader.ReadNextSectionAsync(ct)) != null)
+        try
         {
-            if (!ContentDispositionHeaderValue.TryParse(section.ContentDisposition, out var disposition)
-                || !HeaderUtilities.RemoveQuotes(disposition.Name).Equals("file", StringComparison.Ordinal))
-                continue;
+            var reader = new MultipartReader(boundary, Request.Body);
+            MultipartSection? section;
 
-            var rawName = disposition.FileNameStar.HasValue ? disposition.FileNameStar : disposition.FileName;
-            var fileName = Path.GetFileName(HeaderUtilities.RemoveQuotes(rawName).Value);
-            if (string.IsNullOrWhiteSpace(fileName))
-                return Invalid();
+            while ((section = await reader.ReadNextSectionAsync(ct)) != null)
+            {
+                var disposition = FilePart(section);
+                if (disposition == null)
+                    continue;
 
-            var result = await storage.SaveAsync(section.Body, fileName, ct);
+                var rawName = disposition.FileNameStar.HasValue ? disposition.FileNameStar : disposition.FileName;
+                var fileName = Path.GetFileName(HeaderUtilities.RemoveQuotes(rawName).Value);
+                if (string.IsNullOrWhiteSpace(fileName))
+                    return Invalid();
 
-            return Ok(new UploadResponse(
-                "UPLOAD_SUCCESS",
-                "Tải lên thành công",
-                new UploadData(result.OriginalFileName, result.SavedFileName, result.Size)));
+                // Đọc hết file thì kiểm tra không còn phần "file" nào khác
+                var content = new UploadStream(section.Body, MaxFileBytes, async token =>
+                {
+                    MultipartSection? next;
+                    while ((next = await reader.ReadNextSectionAsync(token)) != null)
+                        if (FilePart(next) != null)
+                            throw new UploadException(400, "INVALID_REQUEST", "Chỉ được gửi một file");
+                });
+
+                var result = await storage.SaveAsync(content, fileName, ct);
+
+                return Ok(new UploadResponse(
+                    "UPLOAD_SUCCESS",
+                    "Tải lên thành công",
+                    new UploadData(result.OriginalFileName, result.SavedFileName, result.Size)));
+            }
+
+            return Invalid();
         }
-
-        return Invalid();
+        catch (UploadException ex)
+        {
+            return Error(ex.Status, ex.Code, ex.Message);
+        }
+        catch (BadHttpRequestException ex) when (ex.StatusCode == 413)
+        {
+            return Error(413, "FILE_TOO_LARGE", "File vượt quá 100 MiB");
+        }
     }
 
-    private IActionResult Invalid() =>
-        BadRequest(new UploadErrorResponse("INVALID_REQUEST", "Request không hợp lệ"));
+    private static ContentDispositionHeaderValue? FilePart(MultipartSection section) =>
+        ContentDispositionHeaderValue.TryParse(section.ContentDisposition, out var d)
+        && HeaderUtilities.RemoveQuotes(d.Name).Equals("file", StringComparison.Ordinal)
+            ? d : null;
+
+    private IActionResult Invalid() => Error(400, "INVALID_REQUEST", "Request không hợp lệ");
+
+    private IActionResult Error(int status, string code, string message) =>
+        StatusCode(status, new UploadErrorResponse(code, message));
 }
