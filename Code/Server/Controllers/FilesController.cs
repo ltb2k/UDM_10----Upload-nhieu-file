@@ -4,7 +4,7 @@ using Microsoft.Net.Http.Headers;
 using Server.DTOs;
 using Server.Interfaces;
 using Server.Services;
-
+using Microsoft.AspNetCore.Server.Kestrel.Core.Features;
 namespace Server.Controllers;
 
 [ApiController]
@@ -19,7 +19,8 @@ public class FilesController(IFileStorage storage) : ControllerBase
     public async Task<IActionResult> Upload()
     {
         var ct = HttpContext.RequestAborted;
-
+        var rate = HttpContext.Features.Get<IHttpMinRequestBodyDataRateFeature>();
+if (rate != null) rate.MinDataRate = null;
         if (!MediaTypeHeaderValue.TryParse(Request.ContentType, out var mediaType)
             || !mediaType.MediaType.Equals("multipart/form-data", StringComparison.OrdinalIgnoreCase))
             return Invalid();
@@ -30,7 +31,8 @@ public class FilesController(IFileStorage storage) : ControllerBase
 
         try
         {
-            var reader = new MultipartReader(boundary, Request.Body);
+            var body = new IdleTimeoutStream(Request.Body, TimeSpan.FromSeconds(60));
+var reader = new MultipartReader(boundary, body);
             MultipartSection? section;
 
             while ((section = await reader.ReadNextSectionAsync(ct)) != null)
