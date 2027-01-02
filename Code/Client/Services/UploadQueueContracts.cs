@@ -22,7 +22,7 @@ public sealed record UploadUpdate(
 
 public interface IUploadQueueManager
 {
-    /// Được gọi từ thread nền: ViewModel phải dùng Dispatcher.BeginInvoke khi cập nhật UI.
+     /// Trong WPF được gọi trên UI thread, cập nhật UI trực tiếp được.
     event Action<UploadUpdate>? Updated;
 
     int ActiveCount { get; }
